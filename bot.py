@@ -1,275 +1,556 @@
 
 import os
 import sqlite3
+import asyncio
 import logging
+
 from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyKeyboardMarkup
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 8843708900
 CHANNEL = "@QeshaaX"
 DB = "videos.db"
+DELETE_AFTER = 120
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+
 states = {}
 
-def db():
+
+def connect():
     return sqlite3.connect(DB)
 
-def setup():
-    with db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS videos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT, kind TEXT, season INTEGER,
-            episode INTEGER, file_id TEXT)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS downloads (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER, video_id INTEGER)""")
 
-def menu(admin=False):
-    rows = [["🔎 جست‌وجوی فیلم و سریال"]]
-    if admin:
-        rows += [
+def setup_db():
+    with connect() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                season INTEGER,
+                episode INTEGER,
+                file_id TEXT NOT NULL
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                video_id INTEGER
+            )
+        """)
+
+
+def admin_menu():
+    return ReplyKeyboardMarkup(
+        [
             ["🎬 افزودن محتوا", "📚 آرشیو"],
-            ["📊 آمار", "❌ لغو عملیات"]
-        ]
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+            ["📊 آمار", "❌ لغو عملیات"],
+        ],
+        resize_keyboard=True,
+    )
 
-async def member(bot, uid):
+
+def user_menu():
+    return ReplyKeyboardMarkup(
+        [["🔎 جست‌وجوی فیلم و سریال"]],
+        resize_keyboard=True,
+    )
+
+
+async def is_member(bot, user_id):
     try:
-        m = await bot.get_chat_member(CHANNEL, uid)
-        return m.status in ("member", "administrator", "creator")
+        member = await bot.get_chat_member(CHANNEL, user_id)
+        return member.status in ("member", "administrator", "creator")
     except Exception:
         return False
 
-async def join(message):
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("عضویت در کانال", url="https://t.me/QeshaaX")
-    ]])
-    await message.reply_text("برای استفاده ابتدا عضو کانال شو.",
-                             reply_markup=kb)
+
+async def ask_join(message):
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "عضویت در کانال",
+            url="https://t.me/QeshaaX",
+        )],
+        [InlineKeyboardButton(
+            "بررسی عضویت",
+            callback_data="check_join",
+        )],
+    ])
+
+    await message.reply_text(
+        "برای استفاده از بات ابتدا عضو کانال شو ❤️",
+        reply_markup=keyboard,
+    )
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    with db() as c:
-        c.execute("INSERT OR IGNORE INTO users VALUES (?)", (u.id,))
-    if not await member(context.bot, u.id):
-        await join(update.message)
-        return
-    await update.message.reply_text(
-        "سلام! به آرشیو QeshaaX خوش اومدی 🎬",
-        reply_markup=menu(u.id == ADMIN_ID)
-    )
+    user = update.effective_user
+
+    with connect() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO users (id) VALUES (?)",
+            (user.id,),
+        )
+
+    if user.id != ADMIN_ID:
+        if not await is_member(context.bot, user.id):
+            await ask_join(update.effective_message)
+            return
+
+    if user.id == ADMIN_ID:
+        await update.message.reply_text(
+            "سلام ادمین! به پنل مدیریت QeshaaX خوش اومدی 🎬",
+            reply_markup=admin_menu(),
+        )
+    else:
+        await update.message.reply_text(
+            "به آرشیو QeshaaX خوش اومدی!",
+            reply_markup=user_menu(),
+        )
+
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
+
     await update.message.reply_text(
         "🛠 پنل مدیریت QeshaaX",
-        reply_markup=menu(True)
+        reply_markup=admin_menu(),
     )
 
-async def receive_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    if u.id != ADMIN_ID:
-        return
-    states[u.id] = {
-        "step": "title",
-        "file_id": update.message.video.file_id
-    }
-    await update.message.reply_text("نام فیلم یا سریال را بفرست:")
 
-async def save(data, season=None, episode=None):
-    with db() as c:
-        c.execute(
-            "INSERT INTO videos (title,kind,season,episode,file_id) VALUES (?,?,?,?,?)",
-            (data["title"], data["kind"], season, episode, data["file_id"])
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id == ADMIN_ID:
+        states.pop(ADMIN_ID, None)
+        await update.message.reply_text(
+            "عملیات لغو شد.",
+            reply_markup=admin_menu(),
         )
 
-async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    msg = update.message
-    t = msg.text.strip()
 
-    if u.id == ADMIN_ID:
-        if t == "❌ لغو عملیات":
-            states.pop(u.id, None)
-            await msg.reply_text("عملیات لغو شد.", reply_markup=menu(True))
-            return
+async def receive_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
 
-        if t == "🎬 افزودن محتوا":
-            states[u.id] = {"step": "waiting_video"}
-            await msg.reply_text("حالا خود ویدیو را ارسال کن:")
-            return
-
-        if t == "📚 آرشیو":
-            with db() as c:
-                rows = c.execute(
-                    "SELECT id,title,kind,season,episode FROM videos ORDER BY id DESC LIMIT 30"
-                ).fetchall()
-            if not rows:
-                await msg.reply_text("آرشیو خالی است.")
-                return
-            buttons = []
-            for i, title, kind, season, episode in rows:
-                label = title
-                if kind == "سریال":
-                    label += f" | فصل {season} قسمت {episode}"
-                buttons.append([InlineKeyboardButton(
-                    "🗑 " + label, callback_data=f"del:{i}"
-                )])
-            await msg.reply_text(
-                "برای حذف روی محتوا بزن:",
-                reply_markup=InlineKeyboardMarkup(buttons)
-            )
-            return
-
-        if t == "📊 آمار":
-            with db() as c:
-                videos = c.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
-                users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-                downloads = c.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
-            await msg.reply_text(
-                f"📊 آمار بات\n\n👥 کاربران: {users}\n"
-                f"🎬 محتواها: {videos}\n⬇️ دانلودها: {downloads}",
-                reply_markup=menu(True)
-            )
-            return
-
-    if u.id == ADMIN_ID and u.id in states:
-        data = states[u.id]
-        step = data["step"]
-
-        if step == "waiting_video":
-            await msg.reply_text("اول ویدیو را به صورت Video بفرست، نه متن.")
-            return
-
-        if step == "title":
-            data["title"] = t
-            data["step"] = "kind"
-            await msg.reply_text(
-                "نوع محتوا را انتخاب کن:",
-                reply_markup=ReplyKeyboardMarkup(
-                    [["فیلم", "سریال"]], resize_keyboard=True
-                )
-            )
-            return
-
-        if step == "kind":
-            if t not in ("فیلم", "سریال"):
-                await msg.reply_text("فقط فیلم یا سریال را انتخاب کن.")
-                return
-            data["kind"] = t
-            if t == "فیلم":
-                await save(data)
-                states.pop(u.id, None)
-                await msg.reply_text("✅ فیلم ذخیره شد.", reply_markup=menu(True))
-            else:
-                data["step"] = "season"
-                await msg.reply_text("شماره فصل را بفرست:")
-            return
-
-        if step == "season":
-            if not t.isdigit():
-                await msg.reply_text("شماره فصل باید عدد باشد.")
-                return
-            data["season"] = int(t)
-            data["step"] = "episode"
-            await msg.reply_text("شماره قسمت را بفرست:")
-            return
-
-        if step == "episode":
-            if not t.isdigit():
-                await msg.reply_text("شماره قسمت باید عدد باشد.")
-                return
-            await save(data, data["season"], int(t))
-            states.pop(u.id, None)
-            await msg.reply_text("✅ قسمت ذخیره شد.", reply_markup=menu(True))
-            return
-
-    if not await member(context.bot, u.id):
-        await join(msg)
+    if user.id != ADMIN_ID:
         return
 
-    with db() as c:
-        rows = c.execute(
-            "SELECT id,title,kind,season,episode FROM videos WHERE title LIKE ?",
-            (f"%{t}%",)
+    video = update.message.video or update.message.document
+
+    if not video:
+        return
+
+    if update.message.video is None:
+        await update.message.reply_text(
+            "لطفاً ویدیو رو به صورت Video ارسال کن، نه فایل Document."
+        )
+        return
+
+    states[user.id] = {
+        "step": "title",
+        "file_id": video.file_id,
+    }
+
+    await update.message.reply_text(
+        "🎬 اسم فیلم یا سریال رو بفرست:"
+    )
+
+
+def save_video(data, season=None, episode=None):
+    with connect() as con:
+        con.execute(
+            """
+            INSERT INTO videos
+            (title, kind, season, episode, file_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                data["title"],
+                data["kind"],
+                season,
+                episode,
+                data["file_id"],
+            ),
+        )
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.message
+    text = message.text.strip()
+
+    if user.id == ADMIN_ID:
+
+        if text == "❌ لغو عملیات":
+            states.pop(user.id, None)
+            await message.reply_text(
+                "عملیات لغو شد.",
+                reply_markup=admin_menu(),
+            )
+            return
+
+        if text == "🎬 افزودن محتوا":
+            states[user.id] = {"step": "waiting_video"}
+            await message.reply_text(
+                "ویدیوی فیلم یا قسمت سریال رو ارسال کن:"
+            )
+            return
+
+        if text == "📚 آرشیو":
+            with connect() as con:
+                rows = con.execute(
+                    """
+                    SELECT id, title, kind, season, episode
+                    FROM videos ORDER BY id DESC LIMIT 30
+                    """
+                ).fetchall()
+
+            if not rows:
+                await message.reply_text("آرشیو هنوز خالیه.")
+                return
+
+            buttons = []
+
+            for item_id, title, kind, season, episode in rows:
+                label = title
+
+                if kind == "سریال":
+                    label += f" | فصل {season} قسمت {episode}"
+
+                buttons.append([
+                    InlineKeyboardButton(
+                        "🗑 " + label,
+                        callback_data=f"del:{item_id}",
+                    )
+                ])
+
+            await message.reply_text(
+                "برای حذف محتوا روی آن بزن:",
+                reply_markup=InlineKeyboardMarkup(buttons),
+            )
+            return
+
+        if text == "📊 آمار":
+            with connect() as con:
+                videos = con.execute(
+                    "SELECT COUNT(*) FROM videos"
+                ).fetchone()[0]
+
+                users = con.execute(
+                    "SELECT COUNT(*) FROM users"
+                ).fetchone()[0]
+
+                downloads = con.execute(
+                    "SELECT COUNT(*) FROM downloads"
+                ).fetchone()[0]
+
+            await message.reply_text(
+                f"📊 آمار QeshaaX\n\n"
+                f"👥 کاربران: {users}\n"
+                f"🎬 محتواها: {videos}\n"
+                f"⬇️ دانلودها: {downloads}",
+                reply_markup=admin_menu(),
+            )
+            return
+
+        if user.id in states:
+            data = states[user.id]
+            step = data["step"]
+
+            if step == "waiting_video":
+                await message.reply_text(
+                    "اول ویدیو رو ارسال کن."
+                )
+                return
+
+            if step == "title":
+                data["title"] = text
+                data["step"] = "kind"
+
+                await message.reply_text(
+                    "نوع محتوا رو انتخاب کن:",
+                    reply_markup=ReplyKeyboardMarkup(
+                        [["فیلم", "سریال"]],
+                        resize_keyboard=True,
+                        one_time_keyboard=True,
+                    ),
+                )
+                return
+
+            if step == "kind":
+                if text not in ("فیلم", "سریال"):
+                    await message.reply_text(
+                        "فقط فیلم یا سریال رو انتخاب کن."
+                    )
+                    return
+
+                data["kind"] = text
+
+                if text == "فیلم":
+                    save_video(data)
+                    states.pop(user.id, None)
+
+                    await message.reply_text(
+                        "✅ فیلم با موفقیت به آرشیو اضافه شد.",
+                        reply_markup=admin_menu(),
+                    )
+                else:
+                    data["step"] = "season"
+                    await message.reply_text(
+                        "شماره فصل رو بفرست:",
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                return
+
+            if step == "season":
+                if not text.isdigit():
+                    await message.reply_text(
+                        "شماره فصل باید عدد باشه."
+                    )
+                    return
+
+                data["season"] = int(text)
+                data["step"] = "episode"
+
+                await message.reply_text("شماره قسمت رو بفرست:")
+                return
+
+            if step == "episode":
+                if not text.isdigit():
+                    await message.reply_text(
+                        "شماره قسمت باید عدد باشه."
+                    )
+                    return
+
+                save_video(
+                    data,
+                    data["season"],
+                    int(text),
+                )
+
+                states.pop(user.id, None)
+
+                await message.reply_text(
+                    "✅ قسمت با موفقیت ذخیره شد.",
+                    reply_markup=admin_menu(),
+                )
+                return
+
+    if text == "🔎 جست‌وجوی فیلم و سریال":
+        await message.reply_text(
+            "اسم فیلم یا سریال رو بفرست:"
+        )
+        return
+
+    if not await is_member(context.bot, user.id):
+        await ask_join(message)
+        return
+
+    with connect() as con:
+        rows = con.execute(
+            """
+            SELECT id, title, kind, season, episode
+            FROM videos
+            WHERE title LIKE ?
+            ORDER BY title
+            LIMIT 30
+            """,
+            (f"%{text}%",),
         ).fetchall()
 
     if not rows:
-        await msg.reply_text("چیزی پیدا نشد.")
+        await message.reply_text(
+            "متأسفانه چیزی پیدا نکردم."
+        )
         return
 
     buttons = []
-    for i, title, kind, season, episode in rows[:30]:
+
+    for item_id, title, kind, season, episode in rows:
         label = title
+
         if kind == "سریال":
             label += f" | فصل {season} قسمت {episode}"
-        buttons.append([InlineKeyboardButton(label, callback_data=f"get:{i}")])
 
-    await msg.reply_text("نتایج:", reply_markup=InlineKeyboardMarkup(buttons))
+        buttons.append([
+            InlineKeyboardButton(
+                label,
+                callback_data=f"get:{item_id}",
+            )
+        ])
 
-async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    uid = q.from_user.id
+    await message.reply_text(
+        "🎬 نتایج جست‌وجو:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
 
-    if q.data.startswith("del:"):
-        if uid != ADMIN_ID:
-            return
-        vid = int(q.data.split(":")[1])
-        with db() as c:
-            c.execute("DELETE FROM videos WHERE id=?", (vid,))
-        await q.edit_message_text("🗑 محتوا حذف شد.")
-        return
 
-    if q.data.startswith("get:"):
-        if not await member(context.bot, uid):
-            await q.message.reply_text("ابتدا عضو کانال شو: https://t.me/QeshaaX")
-            return
-        vid = int(q.data.split(":")[1])
-        with db() as c:
-            row = c.execute(
-                "SELECT title,kind,season,episode,file_id FROM videos WHERE id=?",
-                (vid,)
-            ).fetchone()
-            if row:
-                c.execute(
-                    "INSERT INTO downloads(user_id,video_id) VALUES (?,?)",
-                    (uid, vid)
-                )
-        if not row:
-            await q.message.reply_text("محتوا پیدا نشد.")
-            return
-        title, kind, season, episode, file_id = row
-        caption = title
-        if kind == "سریال":
-            caption += f" | فصل {season} قسمت {episode}"
-        await context.bot.send_video(
-            chat_id=uid, video=file_id, caption=caption
+async def delete_later(bot, chat_id, message_id):
+    await asyncio.sleep(DELETE_AFTER)
+
+    try:
+        await bot.delete_message(
+            chat_id=chat_id,
+            message_id=message_id,
         )
 
-async def main():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ زمان نمایش ویدیو به پایان رسید؛ ویدیو حذف شد.",
+        )
+
+    except Exception:
+        logging.exception("خطا در حذف خودکار ویدیو")
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+
+    if query.data == "check_join":
+        if await is_member(context.bot, user_id):
+            await query.message.reply_text(
+                "عضویت تأیید شد! حالا /start رو بزن."
+            )
+        else:
+            await query.message.reply_text(
+                "هنوز عضو کانال نشدی."
+            )
+        return
+
+    if query.data.startswith("del:"):
+        if user_id != ADMIN_ID:
+            return
+
+        video_id = int(query.data.split(":")[1])
+
+        with connect() as con:
+            con.execute(
+                "DELETE FROM videos WHERE id = ?",
+                (video_id,),
+            )
+
+        await query.edit_message_text(
+            "🗑 محتوا از آرشیو حذف شد."
+        )
+        return
+
+    if query.data.startswith("get:"):
+        if not await is_member(context.bot, user_id):
+            await query.message.reply_text(
+                "ابتدا عضو کانال شو: https://t.me/QeshaaX"
+            )
+            return
+
+        video_id = int(query.data.split(":")[1])
+
+        with connect() as con:
+            row = con.execute(
+                """
+                SELECT title, kind, season, episode, file_id
+                FROM videos WHERE id = ?
+                """,
+                (video_id,),
+            ).fetchone()
+
+            if row:
+                con.execute(
+                    """
+                    INSERT INTO downloads (user_id, video_id)
+                    VALUES (?, ?)
+                    """,
+                    (user_id, video_id),
+                )
+
+        if not row:
+            await query.message.reply_text(
+                "این محتوا پیدا نشد."
+            )
+            return
+
+        title, kind, season, episode, file_id = row
+
+        caption = title
+
+        if kind == "سریال":
+            caption += f" | فصل {season} قسمت {episode}"
+
+        try:
+            sent = await context.bot.send_video(
+                chat_id=user_id,
+                video=file_id,
+                caption=caption,
+            )
+
+            asyncio.create_task(
+                delete_later(
+                    context.bot,
+                    user_id,
+                    sent.message_id,
+                )
+            )
+
+        except Exception:
+            logging.exception("خطا در ارسال ویدیو")
+            await query.message.reply_text(
+                "ارسال ویدیو ناموفق بود. دوباره تلاش کن."
+            )
+
+
+def main():
     if not TOKEN:
-        raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
-    setup()
+        raise RuntimeError(
+            "متغیر BOT_TOKEN تنظیم نشده است."
+        )
+
+    setup_db()
+
     app = Application.builder().token(TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_panel))
-    app.add_handler(MessageHandler(filters.VIDEO, receive_video))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    app.add_handler(CommandHandler("cancel", cancel))
+
+    app.add_handler(
+        MessageHandler(filters.VIDEO, receive_video)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            text_handler,
+        )
+    )
+
     app.add_handler(CallbackQueryHandler(callbacks))
+
     app.run_polling()
 
+
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    main()
